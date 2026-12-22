@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import random
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, AsyncGenerator
+from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -118,9 +120,85 @@ async def list_channels(client: httpx.AsyncClient, guild_id: str) -> list[dict]:
                     "position": ch.get("position", 0),
                     "parent_id": ch.get("parent_id"),
                     "topic": ch.get("topic"),
+                    "last_message_id": ch.get("last_message_id"),
                 }
             )
     return sorted(results, key=lambda x: x["position"])
+
+
+def _format_dm_name(ch: dict) -> str:
+    """Build a human-readable display name for a 1:1 or group DM channel."""
+    if ch.get("name"):
+        return str(ch["name"])
+    recipients = ch.get("recipients") or []
+    names = [r.get("global_name") or r.get("username") or r.get("id", "?") for r in recipients]
+    return ", ".join(names) if names else str(ch.get("id", "dm"))
+
+
+async def list_dms(client: httpx.AsyncClient) -> list[dict]:
+    """List open 1:1 and group DM channels for the current user."""
+    data = await _get(client, "/users/@me/channels")
+    results = []
+    for ch in data:
+        ch_type = ch.get("type")
+        if ch_type not in {1, 3}:
+            continue
+        recipients = ch.get("recipients") or []
+        results.append(
+            {
+                "id": ch["id"],
+                "name": _format_dm_name(ch),
+                "type": "group_dm" if ch_type == 3 else "dm",
+                "recipients": [
+                    {
+                        "id": r.get("id"),
+                        "username": r.get("username"),
+                        "global_name": r.get("global_name"),
+                    }
+                    for r in recipients
+                ],
+                "last_message_id": ch.get("last_message_id"),
+            }
+        )
+    results.sort(
+        key=lambda c: int(c["last_message_id"]) if str(c.get("last_message_id") or "").isdigit() else 0,
+        reverse=True,
+    )
+    return results
+
+
+async def download_attachment(
+    client: httpx.AsyncClient,
+    channel_id: str,
+    msg_id: str,
+    *,
+    output_path: str | Path | None = None,
+    index: int = 0,
+) -> Path | None:
+    """Download an attachment (or sticker fallback) from a Discord message."""
+    msg = await _get(client, f"/channels/{channel_id}/messages/{msg_id}")
+    attachments = msg.get("attachments") or []
+    if index < len(attachments):
+        url = attachments[index].get("url")
+        default_name = attachments[index].get("filename") or f"{msg_id}_{index}"
+    else:
+        return None
+
+    if not url:
+        return None
+
+    target = Path(output_path) if output_path is not None else Path(default_name)
+    if target.exists() and target.is_dir():
+        target = target / default_name
+
+    async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as dl:
+        async with dl.stream("GET", url) as resp:
+            resp.raise_for_status()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(target, "wb") as f:
+                async for chunk in resp.aiter_bytes():
+                    f.write(chunk)
+    return target
 
 
 async def fetch_messages(
@@ -175,8 +253,10 @@ async def fetch_messages(
         # Small delay with jitter to be nice
         await asyncio.sleep(random.uniform(0.3, 1.0))
 
-    # Sort by timestamp ascending
-    all_messages.sort(key=lambda m: m["msg_id"])
+    # Sort numerically by Discord snowflake ID (avoid lexicographical bugs on 18 vs 19 digits)
+    all_messages.sort(
+        key=lambda m: (0, int(m["msg_id"])) if str(m["msg_id"]).isdigit() else (1, m["msg_id"])
+    )
     return all_messages
 
 
@@ -188,15 +268,56 @@ def _parse_message(msg: dict, channel_id: str) -> dict:
     if timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
 
-    # Build content: message text + any attachment URLs
+    # Build content: message text + attachments + stickers + embeds
     content_parts = []
     if msg.get("content"):
         content_parts.append(msg["content"])
+    attachments_meta = []
     for att in msg.get("attachments", []):
-        content_parts.append(f"[attachment: {att.get('filename', 'file')}]")
+        filename = att.get("filename", "file")
+        content_parts.append(f"[attachment: {filename}]")
+        attachments_meta.append(
+            {
+                "id": att.get("id"),
+                "filename": filename,
+                "content_type": att.get("content_type"),
+                "size": att.get("size"),
+                "url": att.get("url"),
+            }
+        )
+    stickers_meta = []
+    for sticker in msg.get("sticker_items", []):
+        s_name = sticker.get("name", "sticker")
+        content_parts.append(f"[sticker: {s_name}]")
+        stickers_meta.append(
+            {
+                "id": sticker.get("id"),
+                "name": s_name,
+                "format_type": sticker.get("format_type"),
+            }
+        )
+    embeds_meta = []
     for embed in msg.get("embeds", []):
         if title := embed.get("title"):
             content_parts.append(f"[embed: {title}]")
+        embeds_meta.append(
+            {
+                "title": embed.get("title"),
+                "type": embed.get("type"),
+                "url": embed.get("url"),
+            }
+        )
+
+    msg_ref = msg.get("message_reference") or {}
+    reply_to_msg_id = msg_ref.get("message_id")
+
+    raw_meta: dict[str, Any] = {}
+    if attachments_meta:
+        raw_meta["attachments"] = attachments_meta
+    if stickers_meta:
+        raw_meta["stickers"] = stickers_meta
+    if embeds_meta:
+        raw_meta["embeds"] = embeds_meta
 
     return {
         "msg_id": msg["id"],
@@ -205,6 +326,8 @@ def _parse_message(msg: dict, channel_id: str) -> dict:
         "sender_name": author.get("global_name") or author.get("username") or "Unknown",
         "content": "\n".join(content_parts),
         "timestamp": timestamp,
+        "reply_to_msg_id": reply_to_msg_id,
+        "raw_json": raw_meta or None,
     }
 
 

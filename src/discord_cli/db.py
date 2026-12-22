@@ -15,19 +15,31 @@ log = logging.getLogger(__name__)
 
 _CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS messages (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform        TEXT    NOT NULL DEFAULT 'discord',
+    guild_id        TEXT,
+    guild_name      TEXT,
+    channel_id      TEXT    NOT NULL,
+    channel_name    TEXT,
+    msg_id          TEXT    NOT NULL,
+    sender_id       TEXT,
+    sender_name     TEXT,
+    content         TEXT,
+    timestamp       TEXT    NOT NULL,
+    reply_to_msg_id TEXT,
+    raw_json        TEXT,
+    UNIQUE(platform, channel_id, msg_id)
+);
+
+CREATE TABLE IF NOT EXISTS channels (
     platform      TEXT    NOT NULL DEFAULT 'discord',
-    guild_id      TEXT,
-    guild_name    TEXT,
     channel_id    TEXT    NOT NULL,
     channel_name  TEXT,
-    msg_id        TEXT    NOT NULL,
-    sender_id     TEXT,
-    sender_name   TEXT,
-    content       TEXT,
-    timestamp     TEXT    NOT NULL,
-    raw_json      TEXT,
-    UNIQUE(platform, channel_id, msg_id)
+    guild_id      TEXT,
+    guild_name    TEXT,
+    channel_type  TEXT,
+    updated_at    TEXT,
+    UNIQUE(platform, channel_id)
 );
 """
 
@@ -86,6 +98,14 @@ class MessageDB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(_CREATE_TABLE + _CREATE_INDEX)
+        self._migrate_schema()
+
+    def _migrate_schema(self) -> None:
+        """Apply idempotent schema migrations for existing SQLite databases."""
+        cols = {row[1] for row in self.conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "reply_to_msg_id" not in cols:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN reply_to_msg_id TEXT")
+            self.conn.commit()
 
     def __enter__(self):
         return self
@@ -94,8 +114,35 @@ class MessageDB:
         self.close()
         return False
 
+    def upsert_channel(
+        self,
+        *,
+        platform: str = "discord",
+        channel_id: str,
+        channel_name: str | None = None,
+        guild_id: str | None = None,
+        guild_name: str | None = None,
+        channel_type: str | None = None,
+    ) -> None:
+        """Insert or update cached channel metadata."""
+        updated_at = datetime.now(timezone.utc).isoformat()
+        self.conn.execute(
+            """INSERT INTO channels
+                   (platform, channel_id, channel_name, guild_id, guild_name,
+                    channel_type, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(platform, channel_id) DO UPDATE SET
+                   channel_name = COALESCE(excluded.channel_name, channels.channel_name),
+                   guild_id = COALESCE(excluded.guild_id, channels.guild_id),
+                   guild_name = COALESCE(excluded.guild_name, channels.guild_name),
+                   channel_type = COALESCE(excluded.channel_type, channels.channel_type),
+                   updated_at = excluded.updated_at""",
+            (platform, channel_id, channel_name, guild_id, guild_name, channel_type, updated_at),
+        )
+        self.conn.commit()
+
     def insert_batch(self, messages: list[dict], platform: str = "discord") -> int:
-        """Batch insert messages. Returns rows actually inserted (excluding dupes)."""
+        """Batch insert messages. Returns rows inserted or backfilled (excluding unchanged dupes)."""
         if not messages:
             return 0
         rows = [
@@ -110,6 +157,7 @@ class MessageDB:
                 m.get("sender_name"),
                 m.get("content"),
                 m["timestamp"].isoformat() if isinstance(m["timestamp"], datetime) else m["timestamp"],
+                m.get("reply_to_msg_id"),
                 json.dumps(m["raw_json"], ensure_ascii=False) if m.get("raw_json") else None,
             )
             for m in messages
@@ -117,10 +165,37 @@ class MessageDB:
         try:
             before = self.conn.total_changes
             self.conn.executemany(
-                """INSERT OR IGNORE INTO messages
+                """INSERT INTO messages
                    (platform, guild_id, guild_name, channel_id, channel_name,
-                    msg_id, sender_id, sender_name, content, timestamp, raw_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    msg_id, sender_id, sender_name, content, timestamp, reply_to_msg_id, raw_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(platform, channel_id, msg_id) DO UPDATE SET
+                       guild_id = COALESCE(messages.guild_id, excluded.guild_id),
+                       guild_name = COALESCE(messages.guild_name, excluded.guild_name),
+                       reply_to_msg_id = COALESCE(
+                           messages.reply_to_msg_id, excluded.reply_to_msg_id
+                       ),
+                       content = CASE
+                           WHEN (messages.content IS NULL OR messages.content = '')
+                                AND excluded.content IS NOT NULL
+                                AND excluded.content != ''
+                           THEN excluded.content
+                           ELSE messages.content
+                       END,
+                       raw_json = COALESCE(messages.raw_json, excluded.raw_json)
+                   WHERE (
+                       messages.guild_id IS NULL AND excluded.guild_id IS NOT NULL
+                   ) OR (
+                       messages.guild_name IS NULL AND excluded.guild_name IS NOT NULL
+                   ) OR (
+                       messages.reply_to_msg_id IS NULL AND excluded.reply_to_msg_id IS NOT NULL
+                   ) OR (
+                       (messages.content IS NULL OR messages.content = '')
+                       AND excluded.content IS NOT NULL
+                       AND excluded.content != ''
+                   ) OR (
+                       messages.raw_json IS NULL AND excluded.raw_json IS NOT NULL
+                   )""",
                 rows,
             )
             self.conn.commit()
@@ -140,18 +215,43 @@ class MessageDB:
             return None
 
     def find_channels(self, channel_str: str) -> list[dict]:
-        """Find candidate stored channels by ID, exact name, or partial name."""
-        channels = self.get_channels()
-        query = channel_str.lower()
+        """Find candidate stored channels by ID, 'Guild > #channel', exact name, or partial."""
+        raw = channel_str.strip()
+        if not raw:
+            return []
 
-        exact_id_matches = [c for c in channels if c["channel_id"] == channel_str]
+        channels = self.get_channels()
+
+        exact_id_matches = [c for c in channels if c["channel_id"] == raw]
         if exact_id_matches:
             return exact_id_matches
 
+        if ">" in raw:
+            guild_part, ch_part = (part.strip() for part in raw.split(">", 1))
+            guild_q = guild_part.lower()
+            ch_q = ch_part.lstrip("#").lower()
+            scoped_exact = [
+                c
+                for c in channels
+                if (c.get("guild_name") and guild_q in c["guild_name"].lower())
+                and (c.get("channel_name") and c["channel_name"].lstrip("#").lower() == ch_q)
+            ]
+            if scoped_exact:
+                return scoped_exact
+            scoped_partial = [
+                c
+                for c in channels
+                if (c.get("guild_name") and guild_q in c["guild_name"].lower())
+                and (c.get("channel_name") and ch_q in c["channel_name"].lstrip("#").lower())
+            ]
+            if scoped_partial:
+                return scoped_partial
+
+        query = raw.lstrip("#").lower()
         exact_name_matches = [
             c
             for c in channels
-            if c.get("channel_name") and c["channel_name"].lower() == query
+            if c.get("channel_name") and c["channel_name"].lstrip("#").lower() == query
         ]
         if exact_name_matches:
             return exact_name_matches
@@ -159,7 +259,8 @@ class MessageDB:
         return [
             c
             for c in channels
-            if c.get("channel_name") and query in c["channel_name"].lower()
+            if (c.get("channel_name") and query in c["channel_name"].lstrip("#").lower())
+            or (c.get("guild_name") and query in c["guild_name"].lower())
         ]
 
     def resolve_channel(self, channel_str: str) -> dict:
@@ -255,21 +356,31 @@ class MessageDB:
         return [dict(r) for r in rows]
 
     def get_channels(self) -> list[dict]:
-        """Get all known channels with message counts."""
+        """Get all known channels with message counts and cached metadata."""
         rows = self.conn.execute(
-            """SELECT channel_id, channel_name, guild_id, guild_name,
-                      COUNT(*) as msg_count,
-                      MIN(timestamp) as first_msg, MAX(timestamp) as last_msg
-               FROM messages
-               GROUP BY channel_id
+            """SELECT m.channel_id,
+                      COALESCE(c.channel_name, m.channel_name) AS channel_name,
+                      COALESCE(c.guild_id, m.guild_id) AS guild_id,
+                      COALESCE(c.guild_name, m.guild_name) AS guild_name,
+                      c.channel_type AS channel_type,
+                      COUNT(*) AS msg_count,
+                      MIN(m.timestamp) AS first_msg,
+                      MAX(m.timestamp) AS last_msg
+               FROM messages m
+               LEFT JOIN channels c ON c.platform = m.platform AND c.channel_id = m.channel_id
+               GROUP BY m.channel_id
                ORDER BY msg_count DESC"""
         ).fetchall()
         return [dict(r) for r in rows]
 
     def get_last_msg_id(self, channel_id: str) -> str | None:
-        """Get the latest msg_id for a channel, used for incremental sync."""
+        """Get the numerically latest snowflake msg_id for a channel."""
         row = self.conn.execute(
-            "SELECT MAX(msg_id) FROM messages WHERE channel_id = ?", (channel_id,)
+            """SELECT msg_id FROM messages
+               WHERE channel_id = ?
+               ORDER BY CAST(msg_id AS INTEGER) DESC
+               LIMIT 1""",
+            (channel_id,),
         ).fetchone()
         return row[0] if row and row[0] is not None else None
 

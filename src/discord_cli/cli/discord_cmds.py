@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import suppress
+from datetime import datetime, timedelta, timezone
 
 import click
 from rich.console import Console
@@ -9,14 +10,18 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
 from ..client import (
+    _format_dm_name,
+    download_attachment,
     fetch_messages,
     get_client,
     get_guild_info,
     list_channels,
+    list_dms,
     list_guilds,
     list_members,
     resolve_guild_id,
     search_guild_messages,
+    snowflake_to_datetime,
 )
 from ..db import MessageDB
 from ._output import emit_error, emit_structured, structured_output_options
@@ -31,27 +36,164 @@ def discord_group():
 
 
 async def _fetch_channel_context(client, channel_id: str) -> dict[str, str | None]:
-    """Resolve channel and guild names for a channel."""
+    """Resolve channel and guild names for a guild channel or DM."""
     channel_name = None
     guild_name = None
     guild_id = None
+    channel_type = None
 
     with suppress(Exception):
         response = await client.get(f"/channels/{channel_id}")
         if response.status_code == 200:
             data = response.json()
-            channel_name = data.get("name")
-            guild_id = data.get("guild_id")
-            if guild_id:
-                guild = await get_guild_info(client, guild_id)
-                if guild:
-                    guild_name = guild.get("name")
+            ch_type = data.get("type")
+            if ch_type in {1, 3}:
+                channel_type = "group_dm" if ch_type == 3 else "dm"
+                channel_name = _format_dm_name(data)
+            else:
+                channel_type = "guild_text"
+                channel_name = data.get("name")
+                guild_id = data.get("guild_id")
+                if guild_id:
+                    guild = await get_guild_info(client, guild_id)
+                    if guild:
+                        guild_name = guild.get("name")
 
     return {
         "channel_name": channel_name,
         "guild_name": guild_name,
         "guild_id": guild_id,
+        "channel_type": channel_type,
     }
+
+
+def _resolve_target_channel_id(db: MessageDB, channel: str) -> str:
+    """Resolve a stored channel name/scope to its ID, or return the raw string if numeric/new."""
+    resolved = db.resolve_channel_id(channel)
+    return resolved if resolved is not None else channel
+
+
+def _is_unchanged(last_local_id: str | None, remote_last_id: str | None) -> bool:
+    """Return True when the remote latest snowflake ID is already stored locally."""
+    if not last_local_id or not remote_last_id:
+        return False
+    if str(last_local_id).isdigit() and str(remote_last_id).isdigit():
+        return int(remote_last_id) <= int(last_local_id)
+    return False
+
+
+async def sync_channel_and_resolve(
+    channel: str,
+    *,
+    limit: int = 5000,
+) -> tuple[str, int]:
+    """Resolve CHANNEL (ID, 'Guild > #channel', or stored name), sync incrementally, return ID+count."""
+    with MessageDB() as db:
+        channel_id = _resolve_target_channel_id(db, channel)
+        last_id = db.get_last_msg_id(channel_id)
+        async with get_client() as client:
+            context = await _fetch_channel_context(client, channel_id)
+            if context.get("channel_name"):
+                db.upsert_channel(
+                    channel_id=channel_id,
+                    channel_name=context.get("channel_name"),
+                    guild_id=context.get("guild_id"),
+                    guild_name=context.get("guild_name"),
+                    channel_type=context.get("channel_type"),
+                )
+            messages = await fetch_messages(client, channel_id, limit=limit, after=last_id)
+            _annotate_messages(messages, context)
+            inserted = db.insert_batch(messages)
+            return channel_id, inserted
+
+
+async def sync_all_channels(
+    *,
+    limit: int = 5000,
+    active_days: int | None = None,
+    include_dms: bool = False,
+    on_progress=None,
+) -> dict[str, int]:
+    """Discover and incrementally sync guild channels (and optionally DMs)."""
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=active_days)
+        if active_days is not None
+        else None
+    )
+    with MessageDB() as db:
+        async with get_client() as client:
+            guilds = await list_guilds(client)
+            channels: list[dict[str, str | None]] = []
+            for guild in guilds:
+                guild_channels = await list_channels(client, guild["id"])
+                for channel in guild_channels:
+                    channels.append(
+                        {
+                            "guild_id": guild["id"],
+                            "guild_name": guild["name"],
+                            "channel_id": channel["id"],
+                            "channel_name": channel["name"],
+                            "channel_type": "guild_text",
+                            "last_message_id": channel.get("last_message_id"),
+                        }
+                    )
+            if include_dms:
+                for dm in await list_dms(client):
+                    channels.append(
+                        {
+                            "guild_id": None,
+                            "guild_name": None,
+                            "channel_id": dm["id"],
+                            "channel_name": dm["name"],
+                            "channel_type": dm["type"],
+                            "last_message_id": dm.get("last_message_id"),
+                        }
+                    )
+
+            if on_progress:
+                on_progress("discovered", len(channels), len(guilds), 0)
+
+            results: dict[str, int] = {}
+            for ch in channels:
+                ch_id = ch["channel_id"]
+                assert ch_id is not None
+                ch_name = ch.get("channel_name") or ch_id
+                label = f"{ch['guild_name']} > #{ch_name}" if ch.get("guild_name") else ch_name
+                db.upsert_channel(
+                    channel_id=ch_id,
+                    channel_name=ch.get("channel_name"),
+                    guild_id=ch.get("guild_id"),
+                    guild_name=ch.get("guild_name"),
+                    channel_type=ch.get("channel_type"),
+                )
+
+                remote_last_id = ch.get("last_message_id")
+                if cutoff is not None and remote_last_id and str(remote_last_id).isdigit():
+                    if snowflake_to_datetime(remote_last_id) < cutoff:
+                        results[ch_id] = 0
+                        if on_progress:
+                            on_progress("skipped", label, 0, None)
+                        continue
+
+                last_id = db.get_last_msg_id(ch_id)
+                if _is_unchanged(last_id, remote_last_id):
+                    results[ch_id] = 0
+                    if on_progress:
+                        on_progress("skipped", label, 0, None)
+                    continue
+
+                try:
+                    messages = await fetch_messages(client, ch_id, limit=limit, after=last_id)
+                    _annotate_messages(messages, ch)
+                    inserted = db.insert_batch(messages)
+                    results[ch_id] = inserted
+                    if on_progress:
+                        on_progress("synced", label, inserted, None)
+                except Exception as exc:
+                    results[ch_id] = 0
+                    if on_progress:
+                        on_progress("error", label, 0, exc)
+            return results
 
 
 def _annotate_messages(messages: list[dict], context: dict[str, str | None]) -> list[dict]:
@@ -119,6 +261,79 @@ def dc_guilds(as_json: bool, as_yaml: bool):
     console.print(f"\nTotal: {len(guilds)} servers")
 
 
+@discord_group.command("dms")
+@structured_output_options
+def dc_dms(as_json: bool, as_yaml: bool):
+    """List open 1:1 and group DM channels."""
+
+    async def _run():
+        async with get_client() as client:
+            return await list_dms(client)
+
+    dms = asyncio.run(_run())
+    if dms:
+        with MessageDB() as db:
+            for dm in dms:
+                db.upsert_channel(
+                    channel_id=dm["id"],
+                    channel_name=dm["name"],
+                    guild_id=None,
+                    guild_name=None,
+                    channel_type=dm["type"],
+                )
+
+    if emit_structured(dms, as_json=as_json, as_yaml=as_yaml):
+        return
+
+    table = Table(title="Discord DMs")
+    table.add_column("ID", style="dim")
+    table.add_column("Name", style="bold")
+    table.add_column("Type", style="cyan")
+
+    for dm in dms:
+        table.add_row(dm["id"], dm["name"], dm["type"])
+
+    console.print(table)
+    console.print(f"\nTotal: {len(dms)} DMs")
+
+
+@discord_group.command("download")
+@click.argument("channel")
+@click.argument("msg_id")
+@click.option("-o", "--output", "output_path", default=None, help="Output file path or directory")
+@click.option("--index", default=0, type=int, help="Attachment index (default: 0)")
+@structured_output_options
+def dc_download(
+    channel: str, msg_id: str, output_path: str | None, index: int, as_json: bool, as_yaml: bool
+):
+    """Download an attachment from CHANNEL MSG_ID."""
+
+    async def _run():
+        with MessageDB() as db:
+            channel_id = _resolve_target_channel_id(db, channel)
+        async with get_client() as client:
+            return await download_attachment(
+                client, channel_id, msg_id, output_path=output_path, index=index
+            )
+
+    path = asyncio.run(_run())
+    if path is None:
+        if emit_error(
+            "attachment_not_found",
+            f"No attachment found for {channel} #{msg_id}.",
+            as_json=as_json,
+            as_yaml=as_yaml,
+        ):
+            raise SystemExit(1) from None
+        console.print(f"[yellow]No attachment found for {channel} #{msg_id}.[/yellow]")
+        return
+
+    payload = {"downloaded": True, "path": str(path), "channel": channel, "msg_id": msg_id}
+    if emit_structured(payload, as_json=as_json, as_yaml=as_yaml):
+        return
+    console.print(f"[green]✓[/green] Downloaded to {path}")
+
+
 @discord_group.command("channels")
 @click.argument("guild")
 @structured_output_options
@@ -161,19 +376,28 @@ def dc_channels(guild: str, as_json: bool, as_yaml: bool):
 @click.option("--channel-name", help="Channel name to store with messages")
 @structured_output_options
 def dc_history(channel: str, limit: int, guild_name: str | None, channel_name: str | None, as_json: bool, as_yaml: bool):
-    """Fetch historical messages from CHANNEL (channel ID)."""
+    """Fetch historical messages from CHANNEL (ID, 'Guild > #channel', or stored name)."""
 
     async def _run():
         with MessageDB() as db:
+            channel_id = _resolve_target_channel_id(db, channel)
             async with get_client() as client:
-                context = await _fetch_channel_context(client, channel)
+                context = await _fetch_channel_context(client, channel_id)
                 if channel_name:
                     context["channel_name"] = channel_name
                 elif context.get("channel_name") is None:
-                    context["channel_name"] = channel
+                    context["channel_name"] = channel_id
 
                 if guild_name:
                     context["guild_name"] = guild_name
+
+                db.upsert_channel(
+                    channel_id=channel_id,
+                    channel_name=context.get("channel_name"),
+                    guild_id=context.get("guild_id"),
+                    guild_name=context.get("guild_name"),
+                    channel_type=context.get("channel_type"),
+                )
 
                 with Progress(
                     SpinnerColumn(),
@@ -181,10 +405,10 @@ def dc_history(channel: str, limit: int, guild_name: str | None, channel_name: s
                     console=console,
                 ) as progress:
                     task = progress.add_task(
-                        f"Fetching messages from {context.get('channel_name') or channel}...",
+                        f"Fetching messages from {context.get('channel_name') or channel_id}...",
                         total=None,
                     )
-                    messages = await fetch_messages(client, channel, limit=limit)
+                    messages = await fetch_messages(client, channel_id, limit=limit)
                     progress.update(task, description=f"Fetched {len(messages)} messages")
 
                 _annotate_messages(messages, context)
@@ -208,12 +432,21 @@ def dc_sync(channel: str, limit: int, as_json: bool, as_yaml: bool):
 
     async def _run():
         with MessageDB() as db:
-            last_id = db.get_last_msg_id(channel)
+            channel_id = _resolve_target_channel_id(db, channel)
+            last_id = db.get_last_msg_id(channel_id)
             if last_id:
                 console.print(f"Syncing from msg_id > {last_id}...")
 
             async with get_client() as client:
-                context = await _fetch_channel_context(client, channel)
+                context = await _fetch_channel_context(client, channel_id)
+                if context.get("channel_name"):
+                    db.upsert_channel(
+                        channel_id=channel_id,
+                        channel_name=context.get("channel_name"),
+                        guild_id=context.get("guild_id"),
+                        guild_name=context.get("guild_name"),
+                        channel_type=context.get("channel_type"),
+                    )
 
                 with Progress(
                     SpinnerColumn(),
@@ -221,10 +454,10 @@ def dc_sync(channel: str, limit: int, as_json: bool, as_yaml: bool):
                     console=console,
                 ) as progress:
                     task_id = progress.add_task(
-                        f"Syncing {context.get('channel_name') or channel}...",
+                        f"Syncing {context.get('channel_name') or channel_id}...",
                         total=None,
                     )
-                    messages = await fetch_messages(client, channel, limit=limit, after=last_id)
+                    messages = await fetch_messages(client, channel_id, limit=limit, after=last_id)
                     progress.update(task_id, description=f"Fetched {len(messages)} new messages")
 
                 _annotate_messages(messages, context)
@@ -307,58 +540,43 @@ def dc_tail(channel: str, limit: int, interval: float, poll_limit: int, store: b
 
 @discord_group.command("sync-all")
 @click.option("-n", "--limit", default=5000, help="Max messages per channel")
-def dc_sync_all(limit: int):
-    """Sync ALL channels in the database."""
+@click.option(
+    "--active-days",
+    default=None,
+    type=int,
+    help="Only sync channels active within the last N days",
+)
+@click.option("--include-dms", is_flag=True, help="Also sync open 1:1 and group DM channels")
+def dc_sync_all(limit: int, active_days: int | None, include_dms: bool):
+    """Sync all guild channels (and optionally DMs), skipping unchanged channels."""
 
-    async def _run():
-        with MessageDB() as db:
-            async with get_client() as client:
-                guilds = await list_guilds(client)
-                channels: list[dict[str, str | None]] = []
-                for guild in guilds:
-                    guild_channels = await list_channels(client, guild["id"])
-                    for channel in guild_channels:
-                        channels.append(
-                            {
-                                "guild_id": guild["id"],
-                                "guild_name": guild["name"],
-                                "channel_id": channel["id"],
-                                "channel_name": channel["name"],
-                            }
-                        )
-
-                if not channels:
-                    if emit_error("no_channels", "No text channels found for this account."):
-                        return {}
+    def on_progress(event: str, label, count: int, err):
+        if event == "discovered":
+            if label == 0:
+                if not emit_error("no_channels", "No text channels found for this account."):
                     console.print("[yellow]No text channels found for this account.[/yellow]")
-                    return {}
-
+            else:
                 console.print(
-                    f"Discovered {len(channels)} channels across {len(guilds)} guilds. Syncing..."
+                    f"Discovered {label} channels across {count} guilds. Syncing..."
                 )
+        elif event == "synced":
+            if count > 0:
+                console.print(f"  [green]✓[/green] {label}: +{count}")
+            else:
+                console.print(f"  [dim]✓ {label}: no new messages[/dim]")
+        elif event == "skipped":
+            console.print(f"  [dim]↷ {label}: unchanged[/dim]")
+        elif event == "error":
+            console.print(f"  [red]✗ {label}: {err}[/red]")
 
-                results: dict[str, int] = {}
-                for ch in channels:
-                    ch_id = ch["channel_id"]
-                    ch_name = ch.get("channel_name") or ch_id
-                    last_id = db.get_last_msg_id(ch_id)
-                    try:
-                        messages = await fetch_messages(client, ch_id, limit=limit, after=last_id)
-                        for msg in messages:
-                            msg["guild_name"] = ch.get("guild_name")
-                            msg["channel_name"] = ch.get("channel_name")
-                        inserted = db.insert_batch(messages)
-                        results[ch_name] = inserted
-                        if inserted > 0:
-                            console.print(f"  [green]✓[/green] {ch_name}: +{inserted}")
-                        else:
-                            console.print(f"  [dim]✓ {ch_name}: no new messages[/dim]")
-                    except Exception as e:
-                        console.print(f"  [red]✗ {ch_name}: {e}[/red]")
-                        results[ch_name] = 0
-                return results
-
-    results = asyncio.run(_run())
+    results = asyncio.run(
+        sync_all_channels(
+            limit=limit,
+            active_days=active_days,
+            include_dms=include_dms,
+            on_progress=on_progress,
+        )
+    )
     total_new = sum(results.values())
     console.print(f"\n[green]✓[/green] Synced {total_new} new messages across {len(results)} channels")
 

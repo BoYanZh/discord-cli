@@ -60,6 +60,7 @@ discord whoami --yaml        # Structured profile
 ```bash
 discord dc guilds            # List servers
 discord dc guilds --yaml     # YAML output
+discord dc dms               # List open 1:1 & group DMs (and cache metadata)
 discord dc channels <GUILD>  # List text channels
 discord dc info <GUILD>      # Server details
 discord dc members <GUILD>   # List members
@@ -68,33 +69,37 @@ discord dc members <GUILD>   # List members
 ### Fetching Messages
 
 ```bash
-discord dc history <CHANNEL_ID> -n 1000   # Fetch history
-discord dc sync <CHANNEL_ID>              # Incremental sync
-discord dc sync-all                       # Sync all known channels
-discord dc tail <CHANNEL_ID> -n 20        # Follow new messages live
-discord dc search <GUILD> "keyword"       # Native Discord search
+discord dc history <CHANNEL> -n 1000         # Fetch history (ID, 'Guild > #channel', or name)
+discord dc sync <CHANNEL>                    # Incremental sync (numeric snowflake order)
+discord dc sync-all --active-days 30         # Sync active guild channels (skips unchanged)
+discord dc sync-all --include-dms            # Also sync open DMs
+discord dc download <CHANNEL> <MSG_ID> -o f  # Download attachment from a message
+discord dc tail <CHANNEL_ID> -n 20           # Follow new messages live
+discord dc search <GUILD> "keyword"          # Native Discord search
 ```
 
 ### Querying Stored Messages
 
 ```bash
 discord search "keyword"                  # Search local DB
-discord search "keyword" -c general       # Filter by channel
+discord search "keyword" -c "Guild > #general" --live  # Sync channel first (--sync-first alias)
+discord recent -c "Guild > #general" -n 30 --live --yaml
 discord stats                             # Per-channel stats
-discord today                             # Today's messages
-discord today -c general --yaml           # Filter + YAML
-discord top                               # Most active senders
+discord today --live                      # Sync before reading today's messages
 discord top --hours 24                    # Last 24h only
-discord timeline                          # Activity chart
-discord timeline --by hour               # Hourly granularity
+discord timeline --by hour                # Activity chart
 ```
 
 ### Data
 
 ```bash
-discord export <CHANNEL> -f json -o out.json   # Export
+discord export <CHANNEL> -f json -o out.json   # Auto-syncs & expands raw_json
+discord export <CHANNEL> --offline -n 100      # Local cache only (--no-sync alias)
+discord export <CHANNEL> --hours 24            # Colorized on TTY, pipe-safe stdout
 discord purge <CHANNEL> -y                     # Delete stored
 ```
+
+Stickers (`[sticker: <name>]`), attachments, embeds, and reply IDs (`reply_to_msg_id`) are stored with metadata in `raw_json`.
 
 ## Workflow: Before Using
 

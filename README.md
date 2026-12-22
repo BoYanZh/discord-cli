@@ -28,7 +28,11 @@ discord-cli uses the Discord HTTP API with a **user token** from your local sess
 ## Features
 
 - Local-first SQLite storage for history, sync, search, export, and analytics
-- `discord dc sync-all` discovers accessible text channels and bootstraps from the API
+- `discord dc sync-all` discovers accessible text channels, skips unchanged ones via `last_message_id`, and supports `--active-days N` and `--include-dms`
+- List open 1:1 and group DMs with `discord dc dms`, download attachments with `discord dc download CHANNEL MSG_ID [-o PATH]`
+- `discord export` writes pipe-safe stdout (colorized on TTY), auto-syncs unless `--offline`, and expands `raw_json`
+- Query commands support `--live` (alias for `--sync-first`) and `Guild > #channel` scoping
+- Stores `sticker_items`, `reply_to_msg_id`, and media metadata (`raw_json`), with numeric snowflake sorting
 - Query commands support `--yaml` and `--json` for scripting and AI agent integration
 - Non-TTY stdout defaults to YAML; override with `OUTPUT=yaml|json|rich|auto`
 - Structured output contract: [SCHEMA.md](./SCHEMA.md)

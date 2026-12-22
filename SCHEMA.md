@@ -27,3 +27,5 @@ error:
 - query commands return arrays or dicts under `data`
 - `status` returns `data.authenticated` plus `data.user`
 - `whoami` returns `data.user`
+- `dc download` returns `data.downloaded`, `data.path`, `data.channel`, and `data.msg_id`
+- `export -f json|yaml` expands `raw_json` from a JSON string into an object when present, and preserves `reply_to_msg_id`
