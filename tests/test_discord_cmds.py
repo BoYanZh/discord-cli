@@ -305,3 +305,121 @@ def test_dc_download_yaml(tmp_path, monkeypatch):
     result = runner.invoke(cli, ["dc", "download", "c-1", "101", "-o", str(out), "--yaml"])
     assert result.exit_code == 0
     assert "downloaded: true" in result.output
+
+
+def test_dc_send_edit_delete_and_guards(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+    with MessageDB() as db:
+        db.insert_batch(
+            [
+                {
+                    "msg_id": "10",
+                    "channel_id": "1234567890",
+                    "channel_name": "general",
+                    "guild_id": "g-1",
+                    "guild_name": "Alpha",
+                    "sender_id": "u-me",
+                    "sender_name": "Me",
+                    "content": "seed",
+                    "timestamp": datetime(2026, 3, 10, 4, 0, tzinfo=timezone.utc),
+                },
+                {
+                    "msg_id": "11",
+                    "channel_id": "9999999999",
+                    "channel_name": "general",
+                    "guild_id": "g-2",
+                    "guild_name": "Beta",
+                    "sender_id": "u-me",
+                    "sender_name": "Me",
+                    "content": "seed2",
+                    "timestamp": datetime(2026, 3, 10, 4, 1, tzinfo=timezone.utc),
+                },
+            ]
+        )
+
+    @asynccontextmanager
+    async def fake_get_client():
+        yield object()
+
+    async def fake_send(client, channel_id, content, *, files=None, reply_to=None):
+        assert channel_id == "1234567890"
+        assert content == "hello"
+        assert reply_to == "10"
+        return {
+            "msg_id": "555",
+            "channel_id": channel_id,
+            "sender_id": "u-me",
+            "sender_name": "Me",
+            "content": content,
+            "reply_to_msg_id": reply_to,
+            "timestamp": datetime(2026, 3, 10, 5, 0, tzinfo=timezone.utc),
+        }
+
+    async def fake_edit(client, channel_id, message_id, content):
+        return {
+            "msg_id": message_id,
+            "channel_id": channel_id,
+            "sender_id": "u-me",
+            "sender_name": "Me",
+            "content": content,
+            "timestamp": datetime(2026, 3, 10, 5, 1, tzinfo=timezone.utc),
+        }
+
+    async def fake_delete(client, channel_id, message_id):
+        return None
+
+    monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    monkeypatch.setattr(discord_cmds, "send_message", fake_send)
+    monkeypatch.setattr(discord_cmds, "edit_message", fake_edit)
+    monkeypatch.setattr(discord_cmds, "delete_message", fake_delete)
+
+    runner = CliRunner()
+
+    # Refuses non-interactive write without --yes
+    no_yes = runner.invoke(cli, ["dc", "send", "Alpha > #general", "hello", "--yaml"])
+    assert no_yes.exit_code == 1
+    assert "confirmation_required" in no_yes.output
+
+    # Refuses ambiguous channel name
+    amb = runner.invoke(cli, ["dc", "send", "general", "hello", "--yes", "--yaml"])
+    assert amb.exit_code == 1
+    assert "channel_resolution_error" in amb.output
+
+    # Refuses channel blocked by allowlist
+    monkeypatch.setenv("DISCORD_ALLOW_WRITE_CHANNELS", "1234567890")
+    blocked = runner.invoke(cli, ["dc", "send", "Beta > #general", "hello", "--yes", "--yaml"])
+    assert blocked.exit_code == 1
+    assert "write_not_allowed" in blocked.output
+
+    # Dry run does not hit API
+    dry = runner.invoke(
+        cli, ["dc", "send", "Alpha > #general", "preview", "-r", "10", "--dry-run", "--yaml"]
+    )
+    assert dry.exit_code == 0
+    assert "dry_run: true" in dry.output
+
+    # Empty message rejected
+    empty = runner.invoke(cli, ["dc", "send", "Alpha > #general", "--yes", "--yaml"])
+    assert empty.exit_code == 1
+    assert "empty_message" in empty.output
+
+    # Send -> edit -> delete keeps local DB in sync
+    sent = runner.invoke(
+        cli, ["dc", "send", "Alpha > #general", "hello", "-r", "10", "--yes", "--yaml"]
+    )
+    assert sent.exit_code == 0
+    assert "555" in sent.output
+
+    edited = runner.invoke(
+        cli, ["dc", "edit", "Alpha > #general", "555", "updated", "--yes", "--yaml"]
+    )
+    assert edited.exit_code == 0
+    with MessageDB() as db:
+        rows = [r for r in db.get_latest(channel_id="1234567890", limit=10) if r["msg_id"] == "555"]
+        assert rows[0]["content"] == "updated"
+
+    deleted = runner.invoke(cli, ["dc", "delete", "Alpha > #general", "555", "--yes", "--yaml"])
+    assert deleted.exit_code == 0
+    with MessageDB() as db:
+        rows = [r for r in db.get_latest(channel_id="1234567890", limit=10) if r["msg_id"] == "555"]
+        assert rows == []

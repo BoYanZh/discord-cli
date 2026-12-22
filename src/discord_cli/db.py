@@ -401,6 +401,38 @@ class MessageDB:
         self.conn.commit()
         return cursor.rowcount
 
+    def update_message(
+        self,
+        channel_id: str,
+        msg_id: str,
+        content: str,
+        *,
+        platform: str = "discord",
+    ) -> int:
+        """Update a stored message's content. Returns rows updated."""
+        cursor = self.conn.execute(
+            """UPDATE messages SET content = ?
+               WHERE platform = ? AND channel_id = ? AND msg_id = ?""",
+            (content, platform, channel_id, msg_id),
+        )
+        self.conn.commit()
+        return cursor.rowcount
+
+    def delete_message(
+        self,
+        channel_id: str,
+        msg_id: str,
+        *,
+        platform: str = "discord",
+    ) -> int:
+        """Delete a single stored message. Returns rows removed."""
+        cursor = self.conn.execute(
+            "DELETE FROM messages WHERE platform = ? AND channel_id = ? AND msg_id = ?",
+            (platform, channel_id, msg_id),
+        )
+        self.conn.commit()
+        return cursor.rowcount
+
     def top_senders(
         self,
         channel_id: str | None = None,

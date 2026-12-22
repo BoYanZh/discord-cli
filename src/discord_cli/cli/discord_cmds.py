@@ -1,17 +1,23 @@
 """Discord subcommands — guilds, channels, history, sync, sync-all, search, members."""
 
 import asyncio
+import os
+import sys
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import click
+import httpx
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
 from ..client import (
     _format_dm_name,
+    delete_message,
     download_attachment,
+    edit_message,
     fetch_messages,
     get_client,
     get_guild_info,
@@ -21,12 +27,115 @@ from ..client import (
     list_members,
     resolve_guild_id,
     search_guild_messages,
+    send_message,
     snowflake_to_datetime,
 )
-from ..db import MessageDB
+from ..db import ChannelResolutionError, MessageDB
 from ._output import emit_error, emit_structured, structured_output_options
 
 console = Console(stderr=True)
+
+_WRITE_WARNING = (
+    "[yellow]Warning:[/yellow] this writes to Discord using your user token. "
+    "Automated sending, editing, or deleting can violate Discord's terms and put "
+    "your account at risk. Use only on accounts you control, sparingly, at your own risk."
+)
+
+
+def _resolve_write_channel_id(
+    channel: str, *, as_json: bool, as_yaml: bool
+) -> tuple[str, str | None, dict[str, str | None]]:
+    """Strictly resolve CHANNEL for write commands (numeric ID or unique local match)."""
+    if channel.strip().isdigit():
+        ch_id = channel.strip()
+        with MessageDB() as db:
+            matches = db.find_channels(ch_id)
+        if len(matches) == 1:
+            row = matches[0]
+            ctx = {
+                "guild_id": row.get("guild_id"),
+                "guild_name": row.get("guild_name"),
+                "channel_name": row.get("channel_name"),
+            }
+            return ch_id, None, ctx
+        return ch_id, None, {}
+    with MessageDB() as db:
+        try:
+            row = db.resolve_channel(channel)
+        except ChannelResolutionError as exc:
+            if not emit_error(
+                "channel_resolution_error", str(exc), as_json=as_json, as_yaml=as_yaml
+            ):
+                console.print(f"[red]✗[/red] {exc}")
+            raise SystemExit(1) from None
+    guild = row.get("guild_name")
+    name = row.get("channel_name") or row["channel_id"]
+    label = f"{guild} > #{name}" if guild else name
+    ctx = {
+        "guild_id": row.get("guild_id"),
+        "guild_name": row.get("guild_name"),
+        "channel_name": row.get("channel_name"),
+    }
+    return row["channel_id"], label, ctx
+
+
+def _check_write_allowlist(channel_id: str, *, as_json: bool, as_yaml: bool) -> None:
+    """Enforce DISCORD_ALLOW_WRITE_CHANNELS when configured."""
+    raw = os.getenv("DISCORD_ALLOW_WRITE_CHANNELS", "").strip()
+    if not raw:
+        return
+    allowed = {item.strip() for item in raw.split(",") if item.strip()}
+    if channel_id not in allowed:
+        message = (
+            f"Write blocked: channel {channel_id} is not in DISCORD_ALLOW_WRITE_CHANNELS."
+        )
+        if not emit_error("write_not_allowed", message, as_json=as_json, as_yaml=as_yaml):
+            console.print(f"[red]✗[/red] {message}")
+        raise SystemExit(1)
+
+
+def _confirm_write(summary: str, *, yes: bool, as_json: bool, as_yaml: bool) -> None:
+    """Print risk warning and require confirmation (or --yes); refuse non-interactive writes."""
+    console.print(_WRITE_WARNING)
+    if yes:
+        return
+    if not sys.stdin.isatty():
+        if not emit_error(
+            "confirmation_required",
+            "Refusing to write in non-interactive mode without --yes.",
+            as_json=as_json,
+            as_yaml=as_yaml,
+        ):
+            console.print("[red]Refusing to write in non-interactive mode without --yes.[/red]")
+        raise SystemExit(1)
+    if not click.confirm(summary, default=False):
+        console.print("[yellow]Aborted.[/yellow]")
+        raise SystemExit(0)
+
+
+def _public_message(msg: dict) -> dict:
+    """Project a parsed message into a JSON/YAML-friendly payload."""
+    ts = msg.get("timestamp")
+    return {
+        "msg_id": msg.get("msg_id"),
+        "channel_id": msg.get("channel_id"),
+        "sender_name": msg.get("sender_name"),
+        "content": msg.get("content"),
+        "reply_to_msg_id": msg.get("reply_to_msg_id"),
+        "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else ts,
+    }
+
+
+def _fail_http(exc: httpx.HTTPStatusError, *, as_json: bool, as_yaml: bool) -> None:
+    """Emit a clean error for a failed Discord write and stop the command."""
+    code = exc.response.status_code
+    label = {401: "unauthorized", 403: "forbidden", 404: "not_found"}.get(code, "http_error")
+    message = f"Discord API returned HTTP {code}."
+    if not emit_error(
+        label, message, as_json=as_json, as_yaml=as_yaml, details={"status_code": code}
+    ):
+        console.print(f"[red]✗[/red] {message}")
+    raise SystemExit(1)
 
 
 @click.group("dc")
@@ -699,3 +808,216 @@ def dc_info(guild: str, as_json: bool, as_yaml: bool):
         table.add_row(k, str(v) if v is not None else "—")
 
     console.print(table)
+
+
+@discord_group.command("send")
+@click.argument("channel")
+@click.argument("content", required=False, default="")
+@click.option(
+    "-f",
+    "--file",
+    "files",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Attach a file to the message (repeatable).",
+)
+@click.option("-r", "--reply", "reply_to", default=None, help="Message ID to reply to")
+@click.option("--dry-run", is_flag=True, help="Preview target and payload without sending")
+@click.option("-y", "--yes", is_flag=True, help="Skip the confirmation prompt")
+@structured_output_options
+def dc_send(
+    channel: str,
+    content: str,
+    files: tuple[Path, ...],
+    reply_to: str | None,
+    dry_run: bool,
+    yes: bool,
+    as_json: bool,
+    as_yaml: bool,
+):
+    """Send a message to CHANNEL (ID, 'Guild > #channel', or unique stored name)."""
+    if not content and not files:
+        if not emit_error(
+            "empty_message",
+            "Nothing to send: provide CONTENT and/or --file.",
+            as_json=as_json,
+            as_yaml=as_yaml,
+        ):
+            console.print("[red]Nothing to send: provide CONTENT and/or --file.[/red]")
+        raise SystemExit(1)
+
+    channel_id, label, ctx = _resolve_write_channel_id(channel, as_json=as_json, as_yaml=as_yaml)
+    _check_write_allowlist(channel_id, as_json=as_json, as_yaml=as_yaml)
+    target_desc = f"{label} ({channel_id})" if label else channel_id
+
+    if dry_run:
+        payload = {
+            "dry_run": True,
+            "action": "send",
+            "channel_id": channel_id,
+            "channel_label": label,
+            "content": content,
+            "files": [str(p) for p in files],
+            "reply_to_msg_id": reply_to,
+        }
+        if emit_structured(payload, as_json=as_json, as_yaml=as_yaml):
+            return
+        console.print(f"[cyan][dry-run][/cyan] Would send to {target_desc}: {content!r}")
+        if files:
+            console.print(f"[dim]  files: {', '.join(str(p) for p in files)}[/dim]")
+        if reply_to:
+            console.print(f"[dim]  reply_to: {reply_to}[/dim]")
+        return
+
+    summary = (
+        f"Send this message + {len(files)} file(s) to {target_desc}?"
+        if files
+        else f"Send this message to {target_desc}?"
+    )
+    _confirm_write(summary, yes=yes, as_json=as_json, as_yaml=as_yaml)
+
+    async def _run():
+        async with get_client() as client:
+            return await send_message(
+                client,
+                channel_id,
+                content,
+                files=list(files) or None,
+                reply_to=reply_to,
+            )
+
+    try:
+        msg = asyncio.run(_run())
+    except httpx.HTTPStatusError as exc:
+        _fail_http(exc, as_json=as_json, as_yaml=as_yaml)
+
+    if ctx:
+        _annotate_messages([msg], ctx)
+    with MessageDB() as db:
+        db.insert_batch([msg])
+
+    if emit_structured({"sent": _public_message(msg)}, as_json=as_json, as_yaml=as_yaml):
+        return
+    suffix = f" with {len(files)} file(s)" if files else ""
+    console.print(f"[green]✓[/green] Sent message {msg['msg_id']}{suffix} to {target_desc}")
+
+
+@discord_group.command("edit")
+@click.argument("channel")
+@click.argument("message_id")
+@click.argument("content")
+@click.option("--dry-run", is_flag=True, help="Preview target and payload without editing")
+@click.option("-y", "--yes", is_flag=True, help="Skip the confirmation prompt")
+@structured_output_options
+def dc_edit(
+    channel: str,
+    message_id: str,
+    content: str,
+    dry_run: bool,
+    yes: bool,
+    as_json: bool,
+    as_yaml: bool,
+):
+    """Edit your own MESSAGE_ID in CHANNEL to the new CONTENT."""
+    channel_id, label, ctx = _resolve_write_channel_id(channel, as_json=as_json, as_yaml=as_yaml)
+    _check_write_allowlist(channel_id, as_json=as_json, as_yaml=as_yaml)
+    target_desc = f"{label} ({channel_id})" if label else channel_id
+
+    if dry_run:
+        payload = {
+            "dry_run": True,
+            "action": "edit",
+            "channel_id": channel_id,
+            "msg_id": message_id,
+            "content": content,
+        }
+        if emit_structured(payload, as_json=as_json, as_yaml=as_yaml):
+            return
+        console.print(
+            f"[cyan][dry-run][/cyan] Would edit {message_id} in {target_desc}: {content!r}"
+        )
+        return
+
+    _confirm_write(
+        f"Edit message {message_id} in {target_desc}?",
+        yes=yes,
+        as_json=as_json,
+        as_yaml=as_yaml,
+    )
+
+    async def _run():
+        async with get_client() as client:
+            return await edit_message(client, channel_id, message_id, content)
+
+    try:
+        msg = asyncio.run(_run())
+    except httpx.HTTPStatusError as exc:
+        _fail_http(exc, as_json=as_json, as_yaml=as_yaml)
+
+    with MessageDB() as db:
+        db.update_message(channel_id, message_id, msg["content"])
+
+    if emit_structured({"edited": _public_message(msg)}, as_json=as_json, as_yaml=as_yaml):
+        return
+    console.print(f"[green]✓[/green] Edited message {message_id} in {target_desc}")
+
+
+@discord_group.command("delete")
+@click.argument("channel")
+@click.argument("message_id")
+@click.option("--dry-run", is_flag=True, help="Preview target without deleting")
+@click.option("-y", "--yes", is_flag=True, help="Skip the confirmation prompt")
+@structured_output_options
+def dc_delete(
+    channel: str,
+    message_id: str,
+    dry_run: bool,
+    yes: bool,
+    as_json: bool,
+    as_yaml: bool,
+):
+    """Delete MESSAGE_ID in CHANNEL (your own message, or with Manage Messages)."""
+    channel_id, label, ctx = _resolve_write_channel_id(channel, as_json=as_json, as_yaml=as_yaml)
+    _check_write_allowlist(channel_id, as_json=as_json, as_yaml=as_yaml)
+    target_desc = f"{label} ({channel_id})" if label else channel_id
+
+    if dry_run:
+        payload = {
+            "dry_run": True,
+            "action": "delete",
+            "channel_id": channel_id,
+            "msg_id": message_id,
+        }
+        if emit_structured(payload, as_json=as_json, as_yaml=as_yaml):
+            return
+        console.print(f"[cyan][dry-run][/cyan] Would delete {message_id} in {target_desc}")
+        return
+
+    _confirm_write(
+        f"Delete message {message_id} in {target_desc}? This cannot be undone.",
+        yes=yes,
+        as_json=as_json,
+        as_yaml=as_yaml,
+    )
+
+    async def _run():
+        async with get_client() as client:
+            await delete_message(client, channel_id, message_id)
+
+    try:
+        asyncio.run(_run())
+    except httpx.HTTPStatusError as exc:
+        _fail_http(exc, as_json=as_json, as_yaml=as_yaml)
+
+    with MessageDB() as db:
+        removed = db.delete_message(channel_id, message_id)
+
+    payload = {
+        "deleted": True,
+        "channel_id": channel_id,
+        "msg_id": message_id,
+        "local_rows_removed": removed,
+    }
+    if emit_structured(payload, as_json=as_json, as_yaml=as_yaml):
+        return
+    console.print(f"[green]✓[/green] Deleted message {message_id} in {target_desc}")

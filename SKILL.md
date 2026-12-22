@@ -74,6 +74,10 @@ discord dc sync <CHANNEL>                    # Incremental sync (numeric snowfla
 discord dc sync-all --active-days 30         # Sync active guild channels (skips unchanged)
 discord dc sync-all --include-dms            # Also sync open DMs
 discord dc download <CHANNEL> <MSG_ID> -o f  # Download attachment from a message
+discord dc send <CHANNEL> "hi" --dry-run     # Preview write without sending
+discord dc send <CHANNEL> "hi" -f a.png -r <MSG_ID> --yes  # Send (requires --yes in non-TTY)
+discord dc edit <CHANNEL> <MSG_ID> "new" --yes
+discord dc delete <CHANNEL> <MSG_ID> --yes
 discord dc tail <CHANNEL_ID> -n 20           # Follow new messages live
 discord dc search <GUILD> "keyword"          # Native Discord search
 ```
@@ -135,3 +139,4 @@ discord today --yaml
 - Do not ask users to share raw token values in chat logs.
 - Prefer auto-extraction via `discord auth --save` over manual token input.
 - Token is stored locally and never uploaded.
+- Write commands (`dc send` / `edit` / `delete`) refuse unconfirmed writes in non-interactive sessions without `--yes`, reject ambiguous channel names, and honor `DISCORD_ALLOW_WRITE_CHANNELS` (comma-separated channel IDs).

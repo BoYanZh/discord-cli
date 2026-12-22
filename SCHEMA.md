@@ -28,4 +28,5 @@ error:
 - `status` returns `data.authenticated` plus `data.user`
 - `whoami` returns `data.user`
 - `dc download` returns `data.downloaded`, `data.path`, `data.channel`, and `data.msg_id`
+- `dc send` returns `data.sent`, `dc edit` returns `data.edited`, `dc delete` returns `data.deleted`, `data.channel_id`, `data.msg_id`, and `data.local_rows_removed` (`--dry-run` returns `data.dry_run: true`)
 - `export -f json|yaml` expands `raw_json` from a JSON string into an object when present, and preserves `reply_to_msg_id`
